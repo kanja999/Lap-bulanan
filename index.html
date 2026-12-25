@@ -3736,24 +3736,39 @@ const pendingOrders = ()=>orders.filter(o=>!o.login).map(o=>{ if(!o.tanggal) o.t
 function buatUsulan(pairs){
   const used = {};
   orders.forEach(o=>(o.verif||[]).forEach(v=>used[v.key] = (used[v.key]||0) + v.qty));
-  const hasil = [];
-  pendingOrders().sort((a,b)=>a.tanggal.localeCompare(b.tanggal) || a.id-b.id).forEach(o=>{
-    const outlet = pairs[h_norm(o.outlet)], mulai = isoDate(o.tanggal);
-    if(!outlet || !mulai) return;
-    let sisa = o.qty;
-    const verif = [];
-    histori.filter(h=>h.outlet === outlet && h_norm(h.produk) === h_norm(o.produk) && isoDate(h.tanggal) >= mulai)
+  // Putaran 1: cocok persis. Putaran 2: "perlu dicek" (tidak dicentang otomatis)
+  const list = pendingOrders().sort((a,b)=>a.tanggal.localeCompare(b.tanggal) || a.id-b.id)
+    .filter(o=>pairs[h_norm(o.outlet)] && isoDate(o.tanggal)).map(o=>({id:o.id, o, verif:[], sisa:o.qty, ragu:false}));
+  [false, true].forEach(longgar=>list.forEach(u=>{
+    const o = u.o, mulai = isoDate(o.tanggal);
+    histori.filter(h=>h.outlet === pairs[h_norm(o.outlet)] && isoDate(h.tanggal))
       .sort((a,b)=>isoDate(a.tanggal).localeCompare(isoDate(b.tanggal)))
       .forEach(h=>{
-        const key = histKey(h), take = Math.min(sisa, h.qty - (used[key]||0));
+        if(u.sisa <= 0) return;
+        const tgl = isoDate(h.tanggal), alasan = [];
+        if(h_norm(h.produk) !== h_norm(o.produk)){
+          if(!longgar || !bedaUkuran(o, h.produk)) return;
+          alasan.push("nama di faktur: " + h.produk);
+        }
+        if(tgl < mulai){
+          // Hanya input manual, dan hanya faktur di bulan yang sama
+          if(!longgar || o.sheetId || tgl < mulai.slice(0,8)+"01") return;
+          alasan.push("faktur lebih dulu dari tanggal input");
+        }
+        const key = histKey(h), take = Math.min(u.sisa, h.qty - (used[key]||0));
         if(take <= 0) return;
-        verif.push({key, faktur: h.faktur, qty: take});
+        u.verif.push({key, faktur: h.faktur, qty: take, tgl, alasan: alasan.join("; ")});
+        if(alasan.length) u.ragu = true;
         used[key] = (used[key]||0) + take;
-        sisa -= take;
+        u.sisa -= take;
       });
-    if(verif.length) hasil.push({id: o.id, o, verif, sisa});
-  });
-  return hasil;
+  }));
+  return list.filter(u=>u.verif.length);
+}
+// "X" dan "X 100 ML" / "X 15" dengan HNA sama (dua arah)
+function bedaUkuran(o, nama){
+  const [a, b] = [h_norm(o.produk), h_norm(nama)].sort((x,y)=>x.length-y.length);
+  return b.startsWith(a+" ") && /^\d+( ?(ML|GR))?$/.test(b.slice(a.length+1)) && getMapping(nama)?.hna === o.hna;
 }
 
 function showSyncModal(html, onOk){
@@ -3808,8 +3823,8 @@ async function cekHistori(){
 function tampilkanUsulan(pairs){
   const usulan = buatUsulan(pairs);
   const noDate = histori.filter(h=>!isoDate(h.tanggal)).length;
-  const list = usulan.map(u=>`<p><label><input type="checkbox" value="${u.id}" checked> <b>${esc(u.o.outlet)}</b> · ${esc(u.o.produk)} · order ${u.o.qty}<br>
-    ${u.verif.map(v=>`Faktur ${esc(v.faktur)}: ${v.qty}`).join(", ")}${u.sisa ? ` — sisa ${u.sisa} tetap On Hand` : ""}</label></p>`).join("");
+  const list = usulan.map(u=>`<p><label><input type="checkbox" value="${u.id}" ${u.ragu ? "" : "checked"}> <b>${esc(u.o.outlet)}</b> · ${esc(u.o.produk)} · order ${u.o.qty}<br>
+    ${u.verif.map(v=>`Faktur ${esc(v.faktur)} (${v.tgl}): ${v.qty}${v.alasan ? `<br>⚠️ Perlu dicek: ${esc(v.alasan)}` : ""}`).join("<br>")}${u.sisa ? ` — sisa ${u.sisa} tetap On Hand` : ""}</label></p>`).join("");
   showSyncModal(`<h3>2. Verifikasi</h3>${list || "<p>Belum ada yang cocok. Semua tetap di On Hand.</p>"}
     ${noDate ? `<p>⚠️ ${noDate} baris Histori dilewati karena format tanggal tidak dikenali.</p>` : ""}`, async el=>{
     const ok = new Set([...el.querySelectorAll("input:checked")].map(c=>Number(c.value)));
