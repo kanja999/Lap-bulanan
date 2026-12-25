@@ -872,6 +872,8 @@
       <button id="btnOnHandEdit" onclick="requestOnHandEdit()">✏️ Edit</button>
       <button id="btnOnHandSave" onclick="saveOnHandLock()" style="display:none;">💾 Save (Kunci)</button>
       <button id="btnAddTransaksi" onclick="openOrderForm()" style="display:none;">+ Tambah Transaksi</button>
+      <button onclick="tarikOrder()">⬇️ Tarik Order</button>
+      <button onclick="cekHistori()">🔍 Cek ke Histori</button>
       <span id="onHandLockStatus" style="font-size:.68rem; color:var(--muted); font-weight:600;">🔒 Terkunci — klik Edit untuk mengubah</span>
     </div>
     <div class="tablewrap">
@@ -1635,7 +1637,7 @@ function renderOnHand(){
       <td class="chk"><input type="checkbox" ${o.login?"checked":""} onchange="toggle(${o.id},'login',this.checked)" ${lockAttr}></td>
       <td class="chk"><input type="checkbox" ${o.program?"checked":""} onchange="toggle(${o.id},'program',this.checked)" ${lockAttr}></td>
       <td>${o.outlet}</td>
-      <td>${o.produk}</td>
+      <td>${o.produk}${o.verif && o.verif.length ? `<br><small>✔ ${o.verif.map(v=>v.faktur).join(", ")}</small>` : ""}${o.tglKirim ? `<br><small>Kirim: ${o.tglKirim}</small>` : ""}</td>
       <td class="num">${o.qty}</td>
       <td class="num">${fmt(o.hna)}</td>
       <td class="num">${fmt(total(o))}</td>
@@ -3623,5 +3625,207 @@ async function initApp(){
 initApp();
 </script>
 
+<script>
+// ===== SINKRON SPREADSHEET + VERIFIKASI ON HAND KE HISTORI =====
+const APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyIIvF9ZVTpA86WYBHuLvjeK5UkigBfRe45Hmjt4TlJ2PlYri_BW0ioAEMyX7mraY0/exec";
+
+async function gasCall(body){
+  const idToken = await firebase.auth().currentUser.getIdToken();
+  const res = await fetch(APPS_SCRIPT_URL, {method:"POST", body: JSON.stringify({...body, idToken})});
+  const data = await res.json();
+  if(data.error) throw new Error(data.error);
+  return data;
+}
+const syncRef = ()=>db.collection("_meta").doc("sheetSync");
+async function loadSync(){
+  const s = await syncRef().get();
+  return {alias:{}, ignore:[], ...(s.exists ? s.data() : {})};
+}
+function syncReady(){
+  if(!firebaseReady){ alert("Firebase belum tersambung."); return false; }
+  if(!onHandEditMode){ alert("Klik tombol Edit dulu."); return false; }
+  return true;
+}
+const esc = s=>String(s).replace(/[&<>"']/g, c=>`&#${c.charCodeAt(0)};`);
+const clean = s=>String(s).replace(/[<>]/g,"").trim();
+
+async function tarikOrder(){
+  if(!syncReady()) return;
+  try{
+    const {rows} = await gasCall({action:"orders"});
+    const cfg = await loadSync();
+    const ada = new Set([...orders.map(o=>o.sheetId), ...cfg.ignore]);
+    const gagal = [];
+    let n = 0, id = Date.now();
+    for(const r of rows){
+      if(ada.has(r.id)) continue;
+      const m = getMapping(r.produk);
+      const hna = m && (m.hna ?? getHarga(m.produk)?.hna);
+      if(!m || !hna){ gagal.push(r.produk); continue; }
+      const o = {id: id++, sheetId: r.id, tanggal: r.tanggal, tglKirim: r.tglKirim,
+        outlet: clean(r.outlet), produk: m.produk, qty: r.qty, hna, group: m.group, divisi: m.divisi,
+        dist: DIST_OPTIONS[0], login:false, program:false, up:false, programKe:null};
+      await db.collection("ordersOnHand").doc(String(o.id)).set(orderDocData(o));
+      orders.push(o); n++;
+    }
+    renderAll();
+    alert(`${n} order baru masuk.` + (gagal.length ? `\nTidak masuk (produk/HNA tidak ada di Master Produk): ${[...new Set(gagal)].join(", ")}` : ""));
+  } catch(err){ alert("Gagal tarik order: " + err.message); }
+}
+
+// Hasil: "yyyy-mm-dd", atau null kalau format tidak dikenali
+function isoDate(s){
+  s = String(s||"").trim();
+  const bln = {jan:1,feb:2,mar:3,apr:4,mei:5,may:5,jun:6,jul:7,agu:8,agt:8,aug:8,sep:9,okt:10,oct:10,nov:11,des:12,dec:12};
+  let m, y, mo, d;
+  if((m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/))) [,y,mo,d] = m;
+  else if((m = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})/))) [,d,mo,y] = m;
+  else if((m = s.match(/^(\d{1,2})[ \-]([A-Za-z]{3})[A-Za-z]*[ \-](\d{4})/))){ d = m[1]; mo = bln[m[2].toLowerCase()]; y = m[3]; }
+  if(!y || !mo || mo > 12 || d > 31) return null;
+  return `${y}-${String(mo).padStart(2,"0")}-${String(d).padStart(2,"0")}`;
+}
+
+// Cadangan kalau AI gagal: semua kata pembeda harus ada di nama outlet
+function localMatch(name, outlets){
+  const words = s=>h_norm(s).split(/[^A-Z0-9]+/).filter(w=>w && !["KLINIK","APOTEK","APOTIK","DR","TOKO","PAK","BU","RS"].includes(w));
+  const n = words(name);
+  return n.length ? outlets.filter(o=>{ const w = words(o); return n.every(x=>w.includes(x)); }) : [];
+}
+
+const histKey = h=>h_norm(h.faktur)+"|"+h_norm(h.produk)+"|"+h_norm(h.outlet);
+const pendingOrders = ()=>orders.filter(o=>o.sheetId && !o.login);
+
+// pairs: {h_norm(nama di sheet): nama outlet di histori}
+function buatUsulan(pairs){
+  const used = {};
+  orders.forEach(o=>(o.verif||[]).forEach(v=>used[v.key] = (used[v.key]||0) + v.qty));
+  const hasil = [];
+  pendingOrders().sort((a,b)=>a.tanggal.localeCompare(b.tanggal) || a.id-b.id).forEach(o=>{
+    const outlet = pairs[h_norm(o.outlet)], mulai = isoDate(o.tanggal);
+    if(!outlet || !mulai) return;
+    let sisa = o.qty;
+    const verif = [];
+    histori.filter(h=>h.outlet === outlet && h_norm(h.produk) === h_norm(o.produk) && isoDate(h.tanggal) >= mulai)
+      .sort((a,b)=>isoDate(a.tanggal).localeCompare(isoDate(b.tanggal)))
+      .forEach(h=>{
+        const key = histKey(h), take = Math.min(sisa, h.qty - (used[key]||0));
+        if(take <= 0) return;
+        verif.push({key, faktur: h.faktur, qty: take});
+        used[key] = (used[key]||0) + take;
+        sisa -= take;
+      });
+    if(verif.length) hasil.push({id: o.id, o, verif, sisa});
+  });
+  return hasil;
+}
+
+function showSyncModal(html, onOk){
+  let el = document.getElementById("syncOverlay");
+  if(!el){
+    el = document.createElement("div");
+    el.id = "syncOverlay";
+    el.style.cssText = "position:fixed;inset:0;background:rgba(15,15,25,.55);z-index:999;display:flex;align-items:center;justify-content:center;padding:16px";
+    document.body.appendChild(el);
+  }
+  el.innerHTML = `<div style="background:var(--card);color:var(--ink);border-radius:14px;padding:18px;width:100%;max-width:420px;max-height:85vh;overflow-y:auto;font-size:.8rem">${html}
+    <div class="addrow" style="margin-top:12px"><button id="syncOk">Lanjut</button><button id="syncNo">Batal</button></div></div>`;
+  el.style.display = "flex";
+  document.getElementById("syncNo").onclick = ()=>el.style.display = "none";
+  document.getElementById("syncOk").onclick = async ()=>{
+    document.getElementById("syncOk").disabled = true;
+    try{ await onOk(el); } catch(err){ alert("Gagal: " + err.message); }
+  };
+}
+
+async function cekHistori(){
+  if(!syncReady()) return;
+  const names = [...new Set(pendingOrders().map(o=>o.outlet))];
+  if(!names.length) return alert("Tidak ada order spreadsheet yang menunggu verifikasi.");
+  const outlets = [...new Set(histori.map(h=>h.outlet).filter(Boolean))];
+  if(!outlets.length) return alert("Histori Transaksi masih kosong.");
+  const cfg = await loadSync();
+  const baru = names.filter(n=>!cfg.alias[h_norm(n)]);
+  let ai = {};
+  if(baru.length){
+    try{ ai = (await gasCall({action:"match", names: baru, outlets})).matches; }
+    catch(err){ alert("AI tidak bisa dipakai (" + err.message + "). Dicocokkan tanpa AI."); }
+  }
+  const rows = names.map((n,i)=>{
+    let cand = cfg.alias[h_norm(n)] ? [cfg.alias[h_norm(n)]] : (ai[n]||[]).filter(x=>outlets.includes(x));
+    if(!cand.length) cand = localMatch(n, outlets);
+    const opt = (v,sel)=>`<option value="${esc(v)}" ${sel?"selected":""}>${esc(v)}</option>`;
+    return `<p><b>${esc(n)}</b><br><select data-i="${i}" style="width:100%"><option value="">— belum ada / lewati —</option>
+      ${cand.map(c=>opt(c, cand.length===1)).join("")}${outlets.filter(o=>!cand.includes(o)).sort().map(o=>opt(o)).join("")}</select></p>`;
+  }).join("");
+  showSyncModal(`<h3>1. Pastikan nama outlet</h3>${rows}`, async el=>{
+    const pairs = {};
+    el.querySelectorAll("select").forEach(s=>{
+      const k = h_norm(names[s.dataset.i]);
+      if(s.value) pairs[k] = cfg.alias[k] = s.value; else delete cfg.alias[k];
+    });
+    await syncRef().set(cfg);
+    tampilkanUsulan(pairs);
+  });
+}
+
+function tampilkanUsulan(pairs){
+  const usulan = buatUsulan(pairs);
+  const noDate = histori.filter(h=>!isoDate(h.tanggal)).length;
+  const list = usulan.map(u=>`<p><label><input type="checkbox" value="${u.id}" checked> <b>${esc(u.o.outlet)}</b> · ${esc(u.o.produk)} · order ${u.o.qty}<br>
+    ${u.verif.map(v=>`Faktur ${esc(v.faktur)}: ${v.qty}`).join(", ")}${u.sisa ? ` — sisa ${u.sisa} tetap On Hand` : ""}</label></p>`).join("");
+  showSyncModal(`<h3>2. Verifikasi</h3>${list || "<p>Belum ada yang cocok. Semua tetap di On Hand.</p>"}
+    ${noDate ? `<p>⚠️ ${noDate} baris Histori dilewati karena format tanggal tidak dikenali.</p>` : ""}`, async el=>{
+    const ok = new Set([...el.querySelectorAll("input:checked")].map(c=>Number(c.value)));
+    const batch = db.batch();
+    const ubah = [], tambah = [];
+    let id = Date.now();
+    usulan.filter(u=>ok.has(u.id)).forEach(u=>{
+      const baru = {...u.o, qty: u.o.qty - u.sisa, login: true, verif: u.verif};
+      batch.set(db.collection("ordersOnHand").doc(String(u.id)), orderDocData(baru));
+      ubah.push([u.o, baru]);
+      if(u.sisa){
+        const s = {...u.o, id: id++, qty: u.sisa};
+        batch.set(db.collection("ordersOnHand").doc(String(s.id)), orderDocData(s));
+        tambah.push(s);
+      }
+    });
+    await batch.commit();
+    ubah.forEach(([o,baru])=>Object.assign(o, baru));
+    orders.push(...tambah);
+    el.style.display = "none";
+    renderAll();
+  });
+}
+
+// Centang Login dilepas manual -> faktur dibebaskan lagi
+const _toggle = toggle;
+toggle = function(id, field, val){
+  const o = orders.find(x=>x.id===id);
+  if(onHandEditMode && field === "login" && !val && o) o.verif = [];
+  _toggle(id, field, val);
+};
+// Order dihapus di web -> jangan ditarik lagi dari spreadsheet
+const _deleteOrder = deleteOrder;
+deleteOrder = async function(id){
+  const o = orders.find(x=>x.id===id);
+  await _deleteOrder(id);
+  if(o && o.sheetId && !orders.some(x=>x.sheetId === o.sheetId)){
+    const cfg = await loadSync();
+    cfg.ignore.push(o.sheetId);
+    await syncRef().set(cfg);
+  }
+};
+// Histori direset -> verifikasi dibatalkan supaya nilai kembali ke On Hand
+const _reset = resetRekapData;
+resetRekapData = async function(){
+  await _reset();
+  if(histori.length) return;
+  for(const o of orders.filter(x=>x.verif && x.verif.length)){
+    o.login = false; o.verif = [];
+    await syncOrderToFirestore(o);
+  }
+  renderAll();
+};
+</script>
 </body>
 </html>
