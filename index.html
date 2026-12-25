@@ -3693,7 +3693,9 @@ function localMatch(name, outlets){
 }
 
 const histKey = h=>h_norm(h.faktur)+"|"+h_norm(h.produk)+"|"+h_norm(h.outlet);
-const pendingOrders = ()=>orders.filter(o=>o.sheetId && !o.login);
+// Input manual tidak punya kolom tanggal: id-nya adalah waktu input (milidetik)
+const tglDariId = id=>{ const d = new Date(id); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; };
+const pendingOrders = ()=>orders.filter(o=>!o.login).map(o=>{ if(!o.tanggal) o.tanggal = tglDariId(o.id); return o; });
 
 // pairs: {h_norm(nama di sheet): nama outlet di histori}
 function buatUsulan(pairs){
@@ -3740,7 +3742,7 @@ function showSyncModal(html, onOk){
 async function cekHistori(){
   if(!syncReady()) return;
   const names = [...new Set(pendingOrders().map(o=>o.outlet))];
-  if(!names.length) return alert("Tidak ada order spreadsheet yang menunggu verifikasi.");
+  if(!names.length) return alert("Tidak ada order yang menunggu verifikasi.");
   const outlets = [...new Set(histori.map(h=>h.outlet).filter(Boolean))];
   if(!outlets.length) return alert("Histori Transaksi masih kosong.");
   const cfg = await loadSync();
