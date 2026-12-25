@@ -3639,7 +3639,7 @@ async function gasCall(body){
 const syncRef = ()=>db.collection("_meta").doc("sheetSync");
 async function loadSync(){
   const s = await syncRef().get();
-  return {alias:{}, ignore:[], ...(s.exists ? s.data() : {})};
+  return {alias:{}, produkAlias:{}, ignore:[], ...(s.exists ? s.data() : {})};
 }
 function syncReady(){
   if(!firebaseReady){ alert("Firebase belum tersambung."); return false; }
@@ -3649,21 +3649,56 @@ function syncReady(){
 const esc = s=>String(s).replace(/[&<>"']/g, c=>`&#${c.charCodeAt(0)};`);
 const clean = s=>String(s).replace(/[<>]/g,"").trim();
 
-async function tarikOrder(){
+// Produk dikenali dari nama DAN HNA, karena satu nama bisa punya beberapa kemasan
+const kunciProduk = r=>h_norm(r.produk)+"|"+r.hnaSheet;
+function dataMaster(key){
+  const m = masterProduk[key];
+  if(!m) return null;
+  const produk = m.produk || masterProdukDisplayNames[key] || key;
+  const hna = m.hna ?? getHarga(produk)?.hna;
+  return hna ? {key, produk, hna, group: m.group, divisi: m.divisi} : null;
+}
+function cariProduk(r, cfg){
+  const pilihan = dataMaster(cfg.produkAlias[kunciProduk(r)]);
+  if(pilihan) return pilihan;
+  const m = dataMaster(h_norm(r.produk));
+  return m && m.hna === r.hnaSheet ? m : null;
+}
+// Saran saja (tetap perlu disetujui): abaikan CRM/CREAM, %, spasi dan tanda baca
+const intiNama = s=>h_norm(s).replace(/\b(CRM|CREAM)\b/g,"").replace(/[^A-Z0-9]/g,"");
+
+function tanyaProduk(list, cfg){
+  const keys = Object.keys(masterProduk).filter(dataMaster).sort();
+  const rows = list.map((r,i)=>{
+    const mirip = keys.filter(k=>intiNama(k).startsWith(intiNama(r.produk)) && dataMaster(k).hna === r.hnaSheet);
+    return `<p><b>${esc(r.produk)}</b><br>${esc(r.kemasan)} · HNA sheet ${fmt(r.hnaSheet)}<br><select data-i="${i}" style="width:100%"><option value="">— lewati —</option>
+      ${keys.map(k=>`<option value="${esc(k)}" ${mirip.length===1 && mirip[0]===k ? "selected" : ""}>${esc(k)} (${fmt(dataMaster(k).hna)})</option>`).join("")}</select></p>`;
+  }).join("");
+  showSyncModal(`<h3>Pasangkan produk</h3><p>Kalau kemasannya belum ada di Master Produk, pilih "lewati".</p>${rows}`, async el=>{
+    el.querySelectorAll("select").forEach(x=>{ if(x.value) cfg.produkAlias[kunciProduk(list[x.dataset.i])] = x.value; });
+    await syncRef().set(cfg);
+    el.style.display = "none";
+    await tarikOrder(true);
+  });
+}
+
+async function tarikOrder(sudahDitanya){
   if(!syncReady()) return;
   try{
     const {rows} = await gasCall({action:"orders"});
     const cfg = await loadSync();
     const ada = new Set([...orders.map(o=>o.sheetId), ...cfg.ignore]);
+    if(rows.some(r=>r.hnaSheet === undefined)) return alert("Code.gs belum diperbarui. Pasang versi baru lalu Deploy > New version.");
+    const asing = [...new Map(rows.filter(r=>!ada.has(r.id) && !cariProduk(r, cfg)).map(r=>[kunciProduk(r), r])).values()];
+    if(asing.length && sudahDitanya !== true) return tanyaProduk(asing, cfg);
     const gagal = [];
     let n = 0, id = Date.now();
     for(const r of rows){
       if(ada.has(r.id)) continue;
-      const m = getMapping(r.produk);
-      const hna = m && (m.hna ?? getHarga(m.produk)?.hna);
-      if(!m || !hna){ gagal.push(r.produk); continue; }
+      const m = cariProduk(r, cfg);
+      if(!m){ gagal.push(`${r.produk} (${r.kemasan})`); continue; }
       const o = {id: id++, sheetId: r.id, tanggal: r.tanggal, tglKirim: r.tglKirim,
-        outlet: clean(r.outlet), produk: m.produk, qty: r.qty, hna, group: m.group, divisi: m.divisi,
+        outlet: clean(r.outlet), produk: m.produk, qty: r.qty, hna: m.hna, group: m.group, divisi: m.divisi,
         dist: DIST_OPTIONS[0], login:false, program:false, up:false, programKe:null};
       await db.collection("ordersOnHand").doc(String(o.id)).set(orderDocData(o));
       orders.push(o); n++;
